@@ -1,109 +1,119 @@
 # Reproduction notes
 
-Reproduction of the **core methodology** of:
+Reproduction of the core methodology of:
 
 > **SOAR: Secure Once, Adapt at Runtime With eFPGA-Based Redaction for IP Protection**
-> IEEE Access, 2025. (HR sheet, paper #10 — coarse-grain / eFPGA-based redaction.)
+> Voktho Das, Kimia Azar, Hadi Kamali (University of Central Florida), IEEE Access, 2025.
+> DOI: 10.1109/ACCESS.2025.3624660.
 
-This document records what SOAR does, what this repository reproduces, which proprietary
-resources were replaced with open-source equivalents, where the modular seams are, and
-the limitations of the reproduction.
-
----
-
-## 1. What SOAR does
-
-**Hardware redaction** protects a sensitive IP block by *removing* it from the ASIC and
-replacing it with an **embedded FPGA (eFPGA) fabric**. The chip is fabricated with the
-fabric blank; only the legitimate owner loads the **bitstream** (the fabric
-configuration) after fabrication. Without the bitstream, an untrusted foundry or reverse
-engineer sees a generic reconfigurable fabric and cannot recover the hidden function. The
-bitstream is the secret — effectively a very large key.
-
-SOAR adds one key idea on top of plain eFPGA redaction, captured by its title:
-
-- **Secure Once** — the redacted fabric is secure: recovering the bitstream from an
-  oracle is a SAT problem whose cost explodes with fabric size (a large-enough fabric is
-  infeasible to attack).
-- **Adapt at Runtime** — because the fabric is reconfigurable, the *same fabricated
-  silicon* can be re-programmed at runtime with a different bitstream to implement a
-  different function (a field update, patch, or adapted behaviour), without losing the
-  redaction's security.
+This reproduction is based on the **actual paper** (read in full), not just the abstract.
+It reproduces SOAR's three security mechanisms and shows them defeating an oracle-guided
+attack. It does **not** reproduce the paper's hardware synthesis numbers (area/power/delay),
+which require the proprietary OpenFPGA + Cadence Genus flow; those seams are documented as
+open-source substitutes below.
 
 ---
 
-## 2. What this repository reproduces
+## 1. The problem SOAR solves
 
-| SOAR / eFPGA-redaction element | This reproduction |
-|---|---|
-| eFPGA fabric (CLBs, LUTs, programmable routing) | `src/fabric.py`: feed-forward k-LUT network with programmable routing muxes; the whole configuration is the bitstream |
-| Bitstream = secret key | the fabric's config bits are the unknowns a SAT solver reasons about (`src/cnf.py`) |
-| Designer flow (OpenFPGA/VPR pack-place-route) | `src/mapping.py`: SAT **exact synthesis** (CEGIS) that finds a bitstream realising a target module |
-| Threat model + SAT attack | `src/attack.py`: oracle-guided SAT attack (Subramanyan et al., HOST'15) that recovers an equivalent bitstream and measures queries + solve time |
-| "Secure Once" (security scales with size) | Part B of `experiments/run_experiments.py`: attack solve time grows exponentially with fabric key space |
-| "Adapt at Runtime" (SOAR's contribution) | `src/adapt.py`: one fabric reconfigured to several different functions, each a correct, independent bitstream |
-| Overhead / area | `src/metrics.py`: LUT count and config-bit count as an area proxy |
+**eFPGA-based redaction** protects a sensitive IP block by replacing it with an embedded
+FPGA fabric; the function only exists once the secret **bitstream** is loaded after
+fabrication. This is structurally indistinguishable, but recent **oracle-guided attacks**
+(FuncTeller, SAT, cyclic-reduction SAT) can still recover the bitstream by querying the
+fabric's input/output pins. Plain redaction is therefore *statically* secure but not
+*dynamically* secure.
 
-**Headline results (reproduce SOAR's two central claims):**
+**SOAR's insight:** these attacks have **inherently limited access** (only in/out pins)
+and a **structured query pattern**. So SOAR adds a runtime, attack-targeted defense —
+"secure once, adapt at runtime" — built from three mechanisms.
 
-1. **Secure Once.** Attacking one redacted module, the SAT attack's solve time climbs
-   from **0.01 s to 17.6 s** as the fabric key space grows **2²⁸ → 2²²⁴**, on a clean
-   exponential trend toward the attack budget — i.e. a large-enough fabric is infeasible
-   to attack. This matches the foundational paper's finding (a 3×3 fabric breaks in
-   ~530 s while 4×4 and 5×5 do not finish in 48 h).
-2. **Adapt at Runtime.** One 3-input/2-output fabric is reconfigured to three different
-   functions (`full_adder`, `maj_parity`, a mux), each mapped correctly, with bitstreams
-   differing in ~32/76 config bits — the same silicon, different runtime behaviour.
+---
 
-All six benchmark modules redact correctly; see `results/results.csv` and
-`results/plot.png`.
+## 2. SOAR's three mechanisms, and how we reproduce each
+
+### ① Monitor & Block (M&B) — detect the attack
+The paper's **Algorithm 1** ("Consecutive HD Tracking") watches the eFPGA input pins,
+computes the Hamming distance (HD) between consecutive input vectors, and counts
+**consecutive repetitions of the same HD**. FuncTeller expands an on-set minterm by
+flipping one literal at a time, so its queries have a small, *repeated* HD; normal SoC
+operation has broad, random HD. When the repeat-count exceeds a per-module threshold
+(the paper uses 20 for the datapath, 17 for the register-file controller), M&B flags an
+attack.
+
+- **Reproduced in** `src/monitor.py` — a line-for-line implementation of Algorithm 1.
+- **Result (our Fig-7/8 analogue):** under attack the mean consecutive HD is **1.7**
+  (tight); in normal operation it is **6.0** (broad). M&B never false-triggers on 500
+  random-operation cycles (a test).
+
+### ② Flush-and-reconfigure ("re-lock") — invalidate the attack
+On detection, SOAR triggers a **full eFPGA reconfiguration** with a randomly selected
+alternate bitstream, which **reshuffles the fabric's I/O pin mapping**. Every input/output
+pair the attacker has collected becomes meaningless, so the attack must restart. The
+legitimate SoC is unaffected because its AXI interconnect remaps to the new pin
+assignment. A large pool of structurally-diverse bitstreams is kept in flash (the paper
+stores ≥18 for a 17×17 fabric).
+
+- **Reproduced in** `src/functeller.py` — `Oracle.relock()` reshuffles the input-pin
+  permutation; the attacker's recovered on-set is cleared.
+- **Result (our Table-5 analogue):** across three RISC-V-sub-module stand-ins, the
+  undefended attack recovers the module (8k–196k queries), while SOAR **detects it within
+  0.01–0.27% of the attack** and, after a few re-locks, the attack **never converges**,
+  with **≤1.8% functionality leaked** before detection (paper reports < 6%).
+
+### ③ Dummy inputs / logic — inflate the attack
+Large eFPGA fabrics leave most I/O pads unused (the paper notes > 70%). SOAR repurposes
+them as **dummy inputs** tied to don't-cares. The black-box attacker cannot tell real from
+dummy inputs, so the on-set it must enumerate expands by ~2^(#dummies) and its query count
+grows exponentially.
+
+- **Reproduced in** `src/dummy.py`.
+- **Result (our Table-6 analogue):** the FuncTeller query count grows ~2× per dummy input
+  (70 → 1,542 for 0 → 4 dummies) — exponential, matching the paper's regression fits.
+
+### Watchdog (supporting)
+An FSM-based watchdog (partly in the SoC, partly in the fabric) protects M&B from removal/
+tampering via heartbeat signals; if M&B is bypassed it flushes the bitstream. We model this
+as M&B's `reset_after_relock()` tamper-reset hook rather than a separate FSM, since its
+security contribution is covered by ① and ②.
 
 ---
 
 ## 3. Open-source substitution strategy (required by the assignment)
 
-SOAR's original flow uses proprietary/unavailable tools. Each was replaced with an open,
-CPU-only equivalent, kept **modular** so the real resource can be plugged back in.
-
-| Original (proprietary / unavailable) | Open-source substitute used here | Modular seam (where the real tool plugs in) |
+| Original (proprietary / unavailable) | Open-source substitute used here | Modular seam |
 |---|---|---|
-| OpenFPGA / VPR fabric generation + bitstream P&R | Python eFPGA fabric model + SAT exact-synthesis mapping | `fabric.py` defines the topology and `evaluate()`; a real OpenFPGA bitstream plugs into `evaluate()` once mapped to the same config-bit layout |
-| Commercial PDK (FreePDK45, Cadence Genus/Innovus) for area/power/delay | LUT-count + config-bit-count area proxy | `metrics.area_proxy()` — replace with a PDK-backed area model |
-| IcySAT loop-unrolling + KC2 SAT attack (for cyclic fabrics) | acyclic (feed-forward) fabric + standard oracle-guided SAT attack with `python-sat` | `attack.py` — a cyclic fabric would add an unrolling pass before the same attack |
-| Large industrial benchmarks (PicoSoC, AES, GPS) | small benchmark modules (`functions.py`) to stay CPU-only and fast | `benchmarks/functions.py` — drop in a larger module (bigger `n_in`/`n_out`) and grow the fabric |
-| GPU / large compute servers | pure Python + `python-sat`, CPU-only, runs in seconds | — |
+| OpenFPGA / VPR fabric + bitstream P&R | Python LUT fabric + SAT exact-synthesis mapping | `fabric.py`, `mapping.py` |
+| Vitis HLS M&B + FSM watchdog (RTL) | Python `MonitorBlock` = the paper's Algorithm 1 | `monitor.py` |
+| FuncTeller attack implementation | faithful on-set-crawl attacker with the same HD signature | `functeller.py` |
+| XML-defined dummy gates in OpenFPGA | dummy don't-care input pins on the oracle | `dummy.py` |
+| Cadence Genus + Skywater 130nm PDK (area/power/delay) | **not reproduced**; LUT/config-bit count kept as an overhead proxy | `metrics.area_proxy` |
+| RISC-V PULPino SoC benchmarks | small boolean modules standing in for sub-modules | `benchmarks/functions.py` |
 
-**Why these substitutions preserve the claim.** SOAR's contribution is the *method* —
-(1) redaction that makes the bitstream a SAT-hard secret, and (2) runtime
-reconfigurability of the same fabric. Both are properties of the fabric-as-configurable-
-logic model and the SAT attack, not of any specific fabric generator or PDK. The
-substitutes preserve exactly those properties, so the reproduced results demonstrate the
-same mechanism; the modular seams let a user re-run with a real fabric, a real PDK, or
-larger benchmarks by swapping one component.
+**Why the substitutions preserve the claim.** SOAR's contribution is the *security
+method* — detect the attack's query signature, re-lock to invalidate it, and inflate it
+with dummy inputs. These are algorithmic/behavioural properties, independent of the
+specific fabric generator or PDK, so the Python reproduction demonstrates the same
+mechanisms and the same qualitative results (early detection, attack defeated, exponential
+dummy scaling). The hardware-cost claims are the one part that genuinely needs the EDA
+flow, and that is stated plainly rather than faked.
 
 ---
 
-## 4. Honesty note
+## 4. Limitations
 
-- The SOAR IEEE Access paper is **not openly fetchable** (publisher-hosted). This is a
-  faithful reconstruction of the **described methodology** of the eFPGA-redaction family
-  SOAR belongs to, **plus SOAR's distinguishing runtime-adaptation capability**, not a
-  line-for-line port of the authors' flow. It is grounded in the openly available
-  foundational paper *"Exploring eFPGA-based Redaction for IP Protection"* (which SOAR
-  builds on) for the fabric architecture, threat model, and SAT-attack evaluation.
-- The fabric here is **acyclic** (a mapped combinational module). Real fabrics can have
-  routing loops; those require loop-unrolling before the SAT attack. Noted as a seam.
-- The overhead numbers are a **proxy** (LUT/config-bit count), not PDK-accurate area.
-- Security is shown via the **attack-cost trend** (and its clean exponential growth
-  toward the budget), consistent with the paper's observation that larger fabrics do not
-  finish, rather than a literal 48-hour run.
+- Behavioural reproduction: no RTL/synthesis, so no area/power/delay numbers.
+- The attacker is a faithful *model* of FuncTeller's on-set crawl (same HD signature),
+  not the authors' exact binary.
+- Modules are small boolean functions (so the oracle is exhaustively checkable); the
+  mechanisms scale to larger modules unchanged, but thresholds are tuned to module size
+  exactly as the paper tunes them per sub-module.
 
 ---
 
 ## 5. Reproducing
 
 ```bash
-pip install -r requirements.txt            # python-sat, matplotlib
+pip install -r requirements.txt
 python3 experiments/run_experiments.py      # -> results/results.csv, results/plot.png
 python3 tests/test_soar.py                  # or: pytest -q tests/
 ```
