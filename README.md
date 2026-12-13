@@ -16,6 +16,8 @@
 **Agent-Based Paper Reproduction · GenAI-Based Chip Design (ECE-GY 9941)**
 Sruthi Raghavan (sr7892)
 
+**🎥 Video demo:** https://drive.google.com/file/d/1HvDnMHElwVm1nSd7g00COlT9WQjFB8aD/view?usp=sharing
+
 Reproduction of the core methodology of:
 
 > **"SOAR: Secure Once, Adapt at Runtime With eFPGA-Based Redaction for IP Protection"**
