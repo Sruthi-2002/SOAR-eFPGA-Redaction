@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/soar.gif" alt="SOAR — eFPGA-based hardware redaction: Secure Once, Adapt at Runtime" width="100%"/>
+  <img src="assets/soar_dev.gif" alt="SOAR — eFPGA-based hardware redaction: Secure Once, Adapt at Runtime" width="100%"/>
 </p>
 
 <p align="center">
