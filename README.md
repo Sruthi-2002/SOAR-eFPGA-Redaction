@@ -133,7 +133,11 @@ python3 experiments/run_experiments.py      # -> results/results.csv, results/pl
 python3 tests/test_soar.py                  # or: pytest -q tests/
 ```
 
-CPU-only, seeded, and the whole thing runs in under a minute.
+CPU-only, seeded, and the whole thing runs in under a minute:
+
+<p align="center">
+  <img src="assets/soar_demo.gif" alt="SOAR tests passing and experiments running (security scaling + runtime adaptation)" width="94%"/>
+</p>
 
 ## Minimal API example
 
